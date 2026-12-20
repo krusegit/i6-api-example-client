@@ -10,7 +10,7 @@ The same `echo-alpha` and `echo-beta` calls, made three ways:
 
 Everything below comes from those repositories' example files and READMEs (OpenAPI repo at
 `79977ae`, Smithy repo at `f15ccf0`, SDK at `d467115`, the revision this repository pins), all
-measured against platform commit `bcb9e21`, which declares error response headers and sends
+measured against platform commit `c0defc9`, which declares error response headers and sends
 `Retry-After`. The OpenAPI snapshots are fetched with a fixed `--authority` (default
 `localhost:8443`), so their `servers` URL, which Kiota bakes in as its fallback base URL, no
 longer changes with the port they were fetched from.
@@ -464,7 +464,7 @@ every OpenAPI example, `repeat: 0` in the tier-1 and Smithy ones. progenitor's `
 
 ## Known platform-side gaps that affect tier 2
 
-These are properties of what the platform serves, not of a generator. Platform commit `bcb9e21`
+These are properties of what the platform serves, not of a generator. Platform commit `c0defc9`
 addressed the first two (the body is unchanged); the third is open.
 
 **1. Addressed: `x-amzn-errortype` is now declared in OpenAPI.** Every per-status error response
