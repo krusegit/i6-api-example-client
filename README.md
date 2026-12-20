@@ -9,7 +9,7 @@ the SDK.
 | Crate | Style |
 |---|---|
 | [`idiomatic/`](idiomatic/src/main.rs) | Everyday Rust: `#[tokio::main]`, `?` with `Box<dyn Error>`, `println!`, one `match` per call. Default lints. |
-| [`functional/`](functional/src/main.rs) | A table of scenarios (call + expected outcome) mapped through pure functions to report lines; effects only in `main`. Clippy `pedantic` + `nursery`, `unwrap_used`, `expect_used`, `panic` and `indexing_slicing` denied in its `Cargo.toml`. Exits `1` if any outcome differs from the expected one. |
+| [`functional/`](functional/src/main.rs) | A table of scenarios (call + expected outcome) mapped through pure functions to report lines; effects only in `main`. Clippy `pedantic` + `nursery`, `unwrap_used`, `expect_used`, `panic` and `indexing_slicing` denied in its `Cargo.toml`. Twelve scenarios, run concurrently; exits `1` if any outcome differs from the expected one (for a `ValidationError`, also its `field`). |
 
 Both show:
 
@@ -18,10 +18,19 @@ Both show:
 - `echo-beta` `transform` with a list of union steps (`Replace`, `Case`,
   `Reverse`, `Truncate`), printing the result, the applied steps and the
   `stats` map;
-- typed errors: `ForbiddenWord` (`e.word`), `QuotaExceeded` (retryable,
-  `e.retry_after_ms`), `ValidationError` (`e.field`, `e.reason`),
-  `TooManySteps`, `EmptyPattern`, and the `Unknown` arm for error types newer
-  than the SDK.
+- typed errors on `echo`: `ForbiddenWord` (422, `e.word`), `QuotaExceeded`
+  (429, retryable, `e.retry_after()`), and `ValidationError` (400, `e.field`,
+  `e.reason`) for `repeat: 0` and for an output over 100 000 characters (both
+  `field` `repeat`);
+- typed errors on `transform`: `ValidationError` for 17 steps (`steps`) and an
+  empty `replace.from` (`steps[0].replace.from`), and `ResultTooLarge` (422,
+  `e.step_index`, `e.max_chars`);
+- the `Unknown` arm for error types newer than the SDK.
+
+The platform allows at most one error type per HTTP status on an operation,
+and 400 belongs to its `ValidationError`, so an invalid value (out of range,
+too long, too large an output) is a `ValidationError` naming the field rather
+than an error type of its own.
 
 [`COMPARISON.md`](COMPARISON.md) sets these programs side by side with clients
 generated from the platform's OpenAPI documents and Smithy model (Rust,
@@ -80,23 +89,34 @@ match client.echo_alpha().echo(&request).await {
     Err(Error::Operation(echo_alpha::EchoError::ForbiddenWord(e))) => {
         println!("ForbiddenWord: the word {:?} is not allowed", e.word);
     }
-    Err(Error::Operation(echo_alpha::EchoError::QuotaExceeded(e))) => { /* e.retry_after_ms */ }
-    Err(Error::Operation(echo_alpha::EchoError::Unknown(e))) => { /* e.status, e.code, e.message */ }
+    Err(Error::Operation(echo_alpha::EchoError::QuotaExceeded(e))) => { /* … e.retry_after() */ }
+    Err(Error::Operation(echo_alpha::EchoError::ValidationError(e))) => {
+        println!("ValidationError: field {:?}: {}", e.field, e.reason);
+    }
+    Err(Error::Operation(echo_alpha::EchoError::Unknown(e))) => { /* … e.status, e.code, e.message */ }
     Err(Error::Operation(other)) => println!("other API error: {other}"),
     Err(other) => return Err(other.into()),
 }
 ```
 
-`functional/` maps the same match to a value:
+`functional/` maps the same match to a value; `Kind::ValidationError` carries
+the field, so each scenario states which field it expects:
 
 ```rust
-fn echo_outcome(result: &Result<echo_alpha::EchoResponse, Error<echo_alpha::EchoError>>) -> Outcome {
+fn echo_outcome(
+    result: &Result<echo_alpha::EchoResponse, Error<echo_alpha::EchoError>>,
+) -> Outcome {
+    use echo_alpha::EchoError;
     match result {
         Ok(reply) => outcome(Kind::Success, describe_echo(reply)),
         Err(Error::Operation(EchoError::ForbiddenWord(e))) => {
             outcome(Kind::ForbiddenWord, format!("word {:?}", e.word))
         }
-        // ... QuotaExceeded, ValidationError, Unknown ...
+        // … QuotaExceeded
+        Err(Error::Operation(EchoError::ValidationError(e))) => {
+            outcome(Kind::ValidationError(e.field.clone()), e.reason.clone())
+        }
+        // … Unknown
         Err(Error::Operation(other)) => outcome(Kind::OtherApiError, other.to_string()),
         Err(other) => outcome(Kind::NoAnswer, error_chain(other)),
     }
