@@ -1,0 +1,9 @@
+[package]
+name = "i6-example-idiomatic"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+i6-api-sdk-client = { git = "https://github.com/krusegit/i6-api-sdk-client", rev = "920e054d40f5cd053b95e3dc22079dcce5688be2" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -1,0 +1,24 @@
+[package]
+name = "i6-example-functional"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+i6-api-sdk-client = { git = "https://github.com/krusegit/i6-api-sdk-client", rev = "920e054d40f5cd053b95e3dc22079dcce5688be2" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
