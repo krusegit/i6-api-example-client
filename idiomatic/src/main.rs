@@ -76,13 +76,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Typed errors: every operation has its own error enum.
     println!();
     let failing_echoes = [
-        ("top secret plans", None), // ForbiddenWord
-        ("trigger:quota", None),    // QuotaExceeded
-        ("hello", Some(0)),         // ValidationError: repeat must be 1..=100
+        ("top secret plans".to_string(), None), // ForbiddenWord
+        ("trigger:quota".to_string(), None),    // QuotaExceeded
+        ("hello".to_string(), Some(0)),         // ValidationError: repeat must be 1..=100
+        ("x".repeat(1001), Some(100)),          // ValidationError: output over 100000 chars
     ];
     for (message, repeat) in failing_echoes {
         let request = echo_alpha::EchoRequest {
-            message: message.to_string(),
+            message,
             repeat,
             style: None,
         };
@@ -113,26 +114,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let failing_transforms = [
-        // TooManySteps: at most 16 steps.
-        vec![echo_beta::Transform::Reverse(echo_beta::Reverse {}); 17],
-        // EmptyPattern: `replace` needs a non-empty `from`.
-        vec![echo_beta::Transform::Replace(echo_beta::Replace {
-            from: String::new(),
-            to: "x".to_string(),
-        })],
+        // ValidationError: at most 16 steps.
+        (
+            "abc".to_string(),
+            vec![echo_beta::Transform::Reverse(echo_beta::Reverse {}); 17],
+        ),
+        // ValidationError: `replace` needs a non-empty `from`.
+        (
+            "abc".to_string(),
+            vec![echo_beta::Transform::Replace(echo_beta::Replace {
+                from: String::new(),
+                to: "x".to_string(),
+            })],
+        ),
+        // ResultTooLarge: 200 characters, each replaced by 64, is over 10000.
+        (
+            "a".repeat(200),
+            vec![echo_beta::Transform::Replace(echo_beta::Replace {
+                from: "a".to_string(),
+                to: "b".repeat(64),
+            })],
+        ),
     ];
-    for steps in failing_transforms {
-        let request = echo_beta::TransformRequest {
-            text: "abc".to_string(),
-            steps,
-        };
+    for (text, steps) in failing_transforms {
+        let request = echo_beta::TransformRequest { text, steps };
         match client.echo_beta().transform(&request).await {
             Ok(reply) => println!("transform succeeded: {}", reply.result),
-            Err(Error::Operation(echo_beta::TransformError::TooManySteps(e))) => {
-                println!("TooManySteps: at most {} steps", e.max);
+            Err(Error::Operation(echo_beta::TransformError::ValidationError(e))) => {
+                println!("ValidationError: field {:?}: {}", e.field, e.reason);
             }
-            Err(Error::Operation(echo_beta::TransformError::EmptyPattern(e))) => {
-                println!("EmptyPattern: step {} has an empty pattern", e.step_index);
+            Err(Error::Operation(echo_beta::TransformError::ResultTooLarge(e))) => {
+                println!(
+                    "ResultTooLarge: step {} would exceed {} characters",
+                    e.step_index, e.max_chars
+                );
             }
             Err(Error::Operation(echo_beta::TransformError::Unknown(e))) => {
                 println!(

@@ -25,15 +25,15 @@ enum Call {
     Transform(echo_beta::TransformRequest),
 }
 
-/// The kind of outcome: success, a typed error, or a failure to get an answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The kind of outcome: success, a typed error (a `ValidationError` with the
+/// path of the offending field), or a failure to get an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     Success,
     ForbiddenWord,
     QuotaExceeded,
-    ValidationError,
-    TooManySteps,
-    EmptyPattern,
+    ValidationError(String),
+    ResultTooLarge,
     OtherApiError,
     UnknownApiError,
     NoAnswer,
@@ -101,21 +101,27 @@ fn pipeline() -> Vec<echo_beta::Transform> {
     ]
 }
 
+fn invalid(field: &str) -> Kind {
+    Kind::ValidationError(field.to_owned())
+}
+
 /// The scenarios: name, expected outcome, call.
 #[rustfmt::skip]
-fn scenarios() -> [Scenario; 10] {
+fn scenarios() -> [Scenario; 12] {
     use echo_alpha::EchoStyle::{Plain, Shout, Whisper};
     [
         ("plain echo",          Kind::Success,         echo("hello ", Some(3), None)),
         ("style plain",         Kind::Success,         echo("Hello i6", None, Some(Plain))),
         ("style shout",         Kind::Success,         echo("Hello i6", None, Some(Shout))),
         ("style whisper",       Kind::Success,         echo("Hello i6", None, Some(Whisper))),
-        ("transform",           Kind::Success,         transform("hello platform", pipeline())   ),
+        ("transform",           Kind::Success,         transform("hello platform", pipeline())),
         ("forbidden word",      Kind::ForbiddenWord,   echo("top secret plans", None, None)),
         ("quota exceeded",      Kind::QuotaExceeded,   echo("trigger:quota", None, None)),
-        ("repeat out of range", Kind::ValidationError, echo("hello", Some(0), None)),
-        ("too many steps",      Kind::TooManySteps,    transform("abc", vec![reverse(); 17])),
-        ("empty pattern",       Kind::EmptyPattern,    transform("abc", vec![replace("", "x")])),
+        ("repeat out of range", invalid("repeat"),     echo("hello", Some(0), None)),
+        ("output too large",    invalid("repeat"),     echo(&"x".repeat(1001), Some(100), None)),
+        ("too many steps",      invalid("steps"),      transform("abc", vec![reverse(); 17])),
+        ("empty pattern",       invalid("steps[0].replace.from"), transform("abc", vec![replace("", "x")])),
+        ("result too large",    Kind::ResultTooLarge,  transform(&"a".repeat(200), vec![replace("a", &"b".repeat(64))])),
     ]
     .map(|(name, expect, call)| Scenario { name, call, expect })
 }
@@ -176,10 +182,9 @@ fn echo_outcome(
                 e.retry_after_ms
             ),
         ),
-        Err(Error::Operation(EchoError::ValidationError(e))) => outcome(
-            Kind::ValidationError,
-            format!("field {:?}: {}", e.field, e.reason),
-        ),
+        Err(Error::Operation(EchoError::ValidationError(e))) => {
+            outcome(Kind::ValidationError(e.field.clone()), e.reason.clone())
+        }
         Err(Error::Operation(EchoError::Unknown(e))) => outcome(
             Kind::UnknownApiError,
             format!("{} {}: {}", e.status, e.code, e.message),
@@ -195,12 +200,13 @@ fn transform_outcome(
     use echo_beta::TransformError;
     match result {
         Ok(reply) => outcome(Kind::Success, describe_transform(reply)),
-        Err(Error::Operation(TransformError::TooManySteps(e))) => {
-            outcome(Kind::TooManySteps, format!("at most {} steps", e.max))
+        Err(Error::Operation(TransformError::ValidationError(e))) => {
+            outcome(Kind::ValidationError(e.field.clone()), e.reason.clone())
         }
-        Err(Error::Operation(TransformError::EmptyPattern(e))) => {
-            outcome(Kind::EmptyPattern, format!("step {}", e.step_index))
-        }
+        Err(Error::Operation(TransformError::ResultTooLarge(e))) => outcome(
+            Kind::ResultTooLarge,
+            format!("step {}: over {} characters", e.step_index, e.max_chars),
+        ),
         Err(Error::Operation(TransformError::Unknown(e))) => outcome(
             Kind::UnknownApiError,
             format!("{} {}: {}", e.status, e.code, e.message),
