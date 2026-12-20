@@ -273,7 +273,7 @@ dependencies = [
 [[package]]
 name = "i6-api-sdk-client"
 version = "0.1.0"
-source = "git+https://github.com/krusegit/i6-api-sdk-client?branch=dev#8cb126fd02b694ace5719026160949ce9331e80e"
+source = "git+https://github.com/krusegit/i6-api-sdk-client?branch=dev#b01a985e6966fe872bb4aa49b8f3a82415f5650e"
 dependencies = [
  "reqwest",
  "serde",
