@@ -93,9 +93,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(Error::Operation(echo_alpha::EchoError::QuotaExceeded(e))) => {
                 println!(
-                    "QuotaExceeded: retryable = {}, retry after {} ms",
+                    "QuotaExceeded: retryable = {}, retry after {:?}",
                     echo_alpha::QuotaExceeded::RETRYABLE,
-                    e.retry_after_ms
+                    e.retry_after()
                 );
             }
             Err(Error::Operation(echo_alpha::EchoError::ValidationError(e))) => {
