@@ -9,7 +9,11 @@ The same `echo-alpha` and `echo-beta` calls, made three ways:
 | 2 | Smithy codegen: smithy-rs, smithy-typescript, smithy-python, Smithy → OpenAPI → Kiota (.NET) | [`i6-api-example-client-smithy`][sm] |
 
 Everything below comes from those repositories' example files and READMEs (OpenAPI repo at
-`2d82572`, Smithy repo at `c794254`, SDK at `920e054`, the revision this repository pins).
+`79977ae`, Smithy repo at `f15ccf0`, SDK at `d467115`, the revision this repository pins), all
+measured against platform commit `bcb9e21`, which declares error response headers and sends
+`Retry-After`. The OpenAPI snapshots are fetched with a fixed `--authority` (default
+`localhost:8443`), so their `servers` URL, which Kiota bakes in as its fallback base URL, no
+longer changes with the port they were fetched from.
 "Live", "offline" and "code" in quoted findings mean what the source README says: observed against
 the platform, tested against a stub, or read from generated code. Statements marked
 *(code reading)* were derived for this document from the generated code and were not run.
@@ -18,10 +22,10 @@ the platform, tested against a stub, or read from generated code. Statements mar
 
 | Language | Use | Why | Runner-up |
 |---|---|---|---|
-| Rust | **Tier 1 SDK** | One git dependency, no codegen on your side. Per-operation error enums chosen by `x-amzn-errortype`, `Unknown` fallbacks for new enum values, union variants and error types, rustls + ALPN h2 by default. | smithy-rs: equally typed and forward compatible, but needs a Gradle/JDK build and retries are off until you enable them. Avoid progenitor: it can't generate from the documents as served. |
-| TypeScript / Node | **smithy-typescript** | One class per error shape (`instanceof`), dispatched by header, `@retryable` retried by default, unknown union variants kept as `$unknown`, defaults omitted. | openapi-typescript + openapi-fetch: lighter (npm only, types only), but the error union is flattened and needs `code` + `in` narrowing; no retries. |
+| Rust | **Tier 1 SDK** | One git dependency, no codegen on your side. Per-operation error enums chosen by `x-amzn-errortype`, `Unknown` fallbacks for new enum values, union variants and error types, `retry_after()` for the hint, rustls + ALPN h2 by default. | smithy-rs: equally typed and forward compatible, but needs a Gradle/JDK build, retries are off until you enable them and `Retry-After` is ignored. Avoid progenitor: it can't generate from the documents as served. |
+| TypeScript / Node | **smithy-typescript** | One class per error shape (`instanceof`), dispatched by header, `@retryable` retried by default and waiting at least `Retry-After`, unknown union variants kept as `$unknown`, defaults omitted. | openapi-typescript + openapi-fetch: lighter (npm only, types only), but the error union is flattened and needs `code` + `in` narrowing; the declared headers are typed but read from a plain `Response`; no retries. |
 | Python | **openapi-python-client** | Published, pinned and plain `pip`/`uv`; errors decoded per status into typed models with all fields. Caveat: unknown enum values and union variants raise *(code reading)*, so regenerate before the server adds them. | smithy-python has the nicer API (exceptions, retries, unknown-value handling), but it is unpublished, pre-release and needs exactly Java 17 to build. |
-| .NET | **Kiota, either route, with workarounds** | No path gives typed errors for the 400/422 shapes. Smithy → OpenAPI → Kiota round-trips the union (`unionStrategy: structure`); OpenAPI → Kiota is one `dotnet tool` but can't decode the union in responses. Both need untyped reads (raw body or `AdditionalData`) for the 400/422 fields and a `RetryHandlerOption` for 429. | — |
+| .NET | **Kiota, either route, with workarounds** | No path gives typed errors for the 400/422 shapes. Smithy → OpenAPI → Kiota round-trips the union (`unionStrategy: structure`); OpenAPI → Kiota is one `dotnet tool` but can't decode the union in responses. Both need untyped reads (raw body or `AdditionalData`) for the 400/422 fields and a `RetryHandlerOption` for 429: Kiota now waits `Retry-After`, but still ends in `AggregateException` instead of the typed error. | — |
 
 If you only remember one thing: **every tier-2 client works over the wire, but the error type you
 get, its retry behaviour and what happens on an unknown value differ by generator**. Check the
@@ -201,8 +205,9 @@ What differs, beyond syntax:
 
 `"top secret plan"` → 422 `ForbiddenWord {word}`; `"trigger:quota"` → 429 `QuotaExceeded
 {retry_after_ms}` (retryable); `repeat` out of range → 400 `ValidationError {field, reason}`. Each
-error body is `{"code":"<Type>","message":…,<fields>}` with the header `x-amzn-errortype: <Type>`.
-`ForbiddenWord` shares 422 with `OutputTooLarge`, `ValidationError` shares 400 with `BadRequest`.
+error body is `{"code":"<Type>","message":…,<fields>}` with the header `x-amzn-errortype: <Type>`;
+`QuotaExceeded` also sends `Retry-After: 1` (seconds, `retry_after_ms` rounded up). The OpenAPI
+documents declare both headers. `ForbiddenWord` shares 422 with `OutputTooLarge`, `ValidationError` shares 400 with `BadRequest`.
 
 **Tier 1, idiomatic** ([`idiomatic/src/main.rs`][t1i]): one `match` per call.
 
@@ -213,7 +218,7 @@ match client.echo_alpha().echo(&request).await {
         println!("ForbiddenWord: the word {:?} is not allowed", e.word);
     }
     Err(Error::Operation(echo_alpha::EchoError::QuotaExceeded(e))) => {
-        // … echo_alpha::QuotaExceeded::RETRYABLE, e.retry_after_ms
+        // … echo_alpha::QuotaExceeded::RETRYABLE, e.retry_after()
     }
     Err(Error::Operation(echo_alpha::EchoError::ValidationError(e))) => {
         println!("ValidationError: field {:?}: {}", e.field, e.reason);
@@ -238,12 +243,13 @@ match result {
 }
 ```
 
-**OpenAPI, Rust (progenitor)** ([`rust/idiomatic/src/main.rs`][oa-rs]): works only after a document rewrite (below); the header is read by hand.
+**OpenAPI, Rust (progenitor)** ([`rust/idiomatic/src/main.rs`][oa-rs]): works only after a document rewrite (below); the declared headers are read by hand.
 
 ```rust
 match alpha.echo(&request).await {
     Err(echo_alpha::Error::ErrorResponse(response)) => {
-        // The header is not in the document; read it off the response.
+        // Declared in the document (an enum per status), but progenitor
+        // ignores response headers: read it off the response.
         let errortype = response.headers().get("x-amzn-errortype").cloned();
         // …
         match response.into_inner() {
@@ -253,17 +259,21 @@ match alpha.echo(&request).await {
     }
     other => panic!("expected an error response, got {other:?}"),
 }
-// … the same shape for EchoError::QuotaExceeded(error) => error.retry_after_ms
+// … the same shape for EchoError::QuotaExceeded(error) => error.retry_after_ms, plus:
+let retry_after = response.headers().get("retry-after").cloned();
 ```
 
-**OpenAPI, TypeScript** ([`node/main.ts`][oa-ts]): `error` is the union of every error body of the operation, including the `4XX`/`5XX` `ApiError` with `code: string`, so `code` alone does not narrow it.
+**OpenAPI, TypeScript** ([`node/main.ts`][oa-ts]): `error` is the union of every error body of the operation, including the `4XX`/`5XX` `ApiError` with `code: string`, so `code` alone does not narrow it. The generated types declare both headers per status, but
+openapi-fetch returns a plain `Response`, so they are read as `string | null`.
 
 ```ts
 const forbidden = failed(await alpha.POST("/echo", { body: forbiddenRequest }), 422);
 if (forbidden.code !== "ForbiddenWord" || !("word" in forbidden)) throw unexpected(forbidden);
 // …
-const quota = failed(await alpha.POST("/echo", { body: quotaRequest }), 429);
+const quotaResult = await alpha.POST("/echo", { body: quotaRequest });
+const quota = failed(quotaResult, 429);
 if (quota.code !== "QuotaExceeded" || !("retry_after_ms" in quota)) throw unexpected(quota);
+const retryAfter = quotaResult.response.headers.get("retry-after");
 // … and inside failed():
 const errorType = response.headers.get("x-amzn-errortype");
 ```
@@ -276,11 +286,14 @@ reply = echo.sync_detailed(client=alpha, body=request)
 forbidden = expect(reply, 422, ForbiddenWord)
 # …
 quota = expect(reply, 429, QuotaExceeded)
+# `retryable` and the declared `Retry-After` header are ignored: no retry.
+retry_after = reply.headers.get("retry-after")
 # …
 invalid = expect(reply, 400, ValidationError)
 ```
 
-**OpenAPI, .NET (Kiota)** ([`dotnet/example/Program.cs`][oa-cs]): 429 has a generated class; 400 and 422 have none (`Could not create error type for 422 in echo`), so their fields are read from the raw body, untyped.
+**OpenAPI, .NET (Kiota)** ([`dotnet/example/Program.cs`][oa-cs]): 429 has a generated class; 400 and 422 have none (`Could not create error type for 422 in echo`), so their fields are read from the raw body, untyped. The 429 call turns retries off: Kiota now
+waits `Retry-After`, but after its last retry it throws `AggregateException`, not `QuotaExceeded`.
 
 ```csharp
 var forbiddenBody = new BodyInspectionHandlerOption { InspectResponseBody = true };
@@ -290,6 +303,7 @@ var word = (await ErrorBody(forbiddenBody)).GetChildNode("word")?.GetStringValue
 // …
 var quota = await Expect<QuotaExceeded>(() =>
     alpha.Echo.PostAsync(new EchoRequest { Message = "trigger:quota" }, c => c.Options.Add(new RetryHandlerOption { MaxRetry = 0 })));
+var retryAfter = ResponseHeader(quota, "Retry-After");
 ```
 
 **Smithy, Rust (smithy-rs)** ([`rust/idiomatic/src/main.rs`][sm-rs]):
@@ -339,7 +353,7 @@ await Expect<Alpha.OutputTooLargeResponseContent>("forbidden word", "ForbiddenWo
 |---|---|---|---|
 | Tier 1 SDK | `x-amzn-errortype`, else body `code` | `Unknown(ApiError { status, code, message })`; enums are `#[non_exhaustive]` | none |
 | progenitor | status → one merged untagged enum per operation; serde picks the variant whose one-value `code` enum matches | `EchoError::ApiError` if the body is exactly `{code, message}`; with extra fields `deny_unknown_fields` rejects it and the call fails with `InvalidResponsePayload` *(code reading)* | `merge_errors` step on the document before generating (progenitor panics otherwise); header read by hand |
-| openapi-typescript | nothing at runtime: the body is typed as the union of all error bodies | the `ApiError` member of the union (`code: string`) | `code` + `in` check to narrow; header from `Response` |
+| openapi-typescript | nothing at runtime: the body is typed as the union of all error bodies | the `ApiError` member of the union (`code: string`) | `code` + `in` check to narrow; headers from the plain `Response` (typed only in the generated types) |
 | openapi-python-client | status, then the first model whose `from_dict` succeeds | `ApiError` for statuses with no schema of their own; a new type on a documented status (400, 422, 429 …) raises in `from_dict` *(code reading)* | a structural `Protocol` because each package has its own `Response` |
 | Kiota (OpenAPI) | status only | the `4XX`/`5XX` `ApiError {Code, Message}`; this is also where today's 400/422 errors land | `BodyInspectionHandlerOption` + parse node for fields; `RetryHandlerOption { MaxRetry = 0 }` |
 | smithy-rs | `x-amzn-errortype`, else `code` | deprecated `Unhandled` variant; enums `#[non_exhaustive]` | `RetryConfig::standard()` to get retries at all |
@@ -387,38 +401,39 @@ requires.
 The error-handling core is identical: the same `Error::Operation(EchoError::…)` arms, including
 `Unknown` and the catch-all that `#[non_exhaustive]` requires. Pick **idiomatic** to learn the API
 or for a script; pick **functional** as a smoke test or CI probe, where you want every outcome
-checked and a non-zero exit. The OpenAPI (235 vs 295 lines) and Smithy (254 vs 300) repositories
+checked and a non-zero exit. The OpenAPI (242 vs 298 lines) and Smithy (255 vs 300) repositories
 make the same split with their own Rust clients.
 
 ## Scorecard
 
 ✅ works as you'd expect · ⚠️ works with a caveat or workaround · ❌ missing or broken. Lines are the
 example files, which are not equal in scope: the tier-1 programs don't parse `--help` or assert on
-success values, and the OpenAPI ones also print the `x-amzn-errortype` header of each error.
+success values, and the OpenAPI ones also print `x-amzn-errortype` and check the 429's
+`Retry-After`.
 
 | Approach | Requests | Unions | Enums | Maps | Typed errors | Fwd compat | Retry | Transport | Setup | Lines |
 |---|---|---|---|---|---|---|---|---|---|---|
 | Tier 1 Rust SDK | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️¹ | ✅ | ✅ | 150 / 287 |
-| OpenAPI · progenitor | ⚠️² | ✅ | ✅ | ✅ | ⚠️³ | ❌⁴ | ❌⁵ | ⚠️⁶ | ❌⁷ | 235 / 295 |
-| OpenAPI · TypeScript | ✅ | ⚠️⁸ | ✅ | ✅ | ⚠️⁹ | ⚠️¹⁰ | ❌⁵ | ⚠️¹¹ | ✅ | 177 |
-| OpenAPI · Python | ⚠️¹² | ⚠️¹³ | ✅ | ✅ | ✅ | ❌¹⁴ | ❌⁵ | ⚠️¹⁵ | ✅ | 209 |
-| OpenAPI · .NET Kiota | ⚠️¹⁶ | ❌¹⁷ | ✅ | ⚠️¹⁸ | ❌¹⁹ | ⚠️²⁰ | ❌²¹ | ✅ | ✅ | 215 |
-| Smithy · smithy-rs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²² | ✅ | ⚠️²³ | 254 / 300 |
-| Smithy · TypeScript | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²⁴ | ✅²⁵ | ⚠️²⁶ | ⚠️²³ | 168 |
-| Smithy · Python | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²⁷ | ✅²⁵ | ⚠️¹⁵ | ❌²⁸ | 175 |
-| Smithy · .NET Kiota | ⚠️²⁹ | ⚠️³⁰ | ✅ | ⚠️¹⁸ | ❌³¹ | ⚠️²⁰ | ❌²¹ | ✅ | ❌³² | 187 |
+| OpenAPI · progenitor | ⚠️² | ✅ | ✅ | ✅ | ⚠️³ | ❌⁴ | ❌⁵ | ⚠️⁶ | ❌⁷ | 242 / 298 |
+| OpenAPI · TypeScript | ✅ | ⚠️⁸ | ✅ | ✅ | ⚠️⁹ | ⚠️¹⁰ | ❌⁵ | ⚠️¹¹ | ✅ | 184 |
+| OpenAPI · Python | ⚠️¹² | ⚠️¹³ | ✅ | ✅ | ✅ | ❌¹⁴ | ❌⁵ | ⚠️¹⁵ | ✅ | 213 |
+| OpenAPI · .NET Kiota | ⚠️¹⁶ | ❌¹⁷ | ✅ | ⚠️¹⁸ | ❌¹⁹ | ⚠️²⁰ | ⚠️²¹ | ✅ | ✅ | 222 |
+| Smithy · smithy-rs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²² | ✅ | ⚠️²³ | 255 / 300 |
+| Smithy · TypeScript | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²⁴ | ✅²⁵ | ⚠️²⁶ | ⚠️²³ | 169 |
+| Smithy · Python | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²⁷ | ⚠️²⁵ | ⚠️¹⁵ | ❌²⁸ | 176 |
+| Smithy · .NET Kiota | ⚠️²⁹ | ⚠️³⁰ | ✅ | ⚠️¹⁸ | ❌³¹ | ⚠️²⁰ | ⚠️²¹ | ✅ | ❌³² | 186 |
 
 Where two line counts are given: idiomatic / functional.
 
-1. Each error type has a `RETRYABLE` constant and `QuotaExceeded::retry_after_ms` is typed, but the SDK has no retry loop of its own; you write it.
+1. Each error type has a `RETRYABLE` constant, and `Error::retry_after()` / `QuotaExceeded::retry_after()` return the hint as a `Duration` (from the body's `retry_after_ms`), but the SDK has no retry loop of its own; you write it.
 2. Fields with defaults are not `Option`: `repeat: NonZeroU32`, `style: EchoStyle` must be written out (`NonZeroU32::new(3).unwrap()`); no builder.
-3. Only after the `merge_errors` document rewrite; one enum per operation that no longer says which status carries which error.
+3. Only after the `merge_errors` document rewrite, still needed with the new documents; one enum per operation that no longer says which status carries which error. The declared headers are not generated.
 4. Unknown enum values and union variants fail the whole call (`InvalidResponsePayload`) *(code reading)*.
-5. `retryable` (`x-i6-error`) is ignored; it survives only as description text. No built-in retry for 429.
+5. `retryable` (`x-i6-error`) is ignored; it survives only as description text. No built-in retry for 429, and the declared `Retry-After` is read only by hand (openapi-typescript types it; openapi-python-client and progenitor ignore it).
 6. The generated crates use reqwest without TLS (`invalid URL, scheme is not http` over `https://`); the example adds a plain `reqwest = "0.13.5"` line to turn on rustls + ALPN h2.
 7. progenitor panics on the documents as served (`response_types.len() <= 1`); a custom merge step has to run first, and progenitor is used as a library.
 8. "Exactly one key" is not enforced: `{ reverse: {}, case: {…} }` type-checks.
-9. `error` is one flattened union not tied to `response.status`; narrowing needs `code` plus an `in` check.
+9. `error` is one flattened union not tied to `response.status`; narrowing needs `code` plus an `in` check. `x-amzn-errortype` is typed per status in the generated types, but openapi-fetch returns a plain `Response`, so it doesn't help at runtime.
 10. No runtime decoding: unknown values pass through but are typed as known ones *(not tested)*.
 11. TLS via Node's global `fetch`; the README doesn't state whether HTTP/2 is negotiated.
 12. Defaults are always sent (`{'message': 'x', 'repeat': 1, 'style': 'plain'}`); renamed fields `from_`, `max_`.
@@ -428,13 +443,13 @@ Where two line counts are given: idiomatic / functional.
 16. Every property nullable; the constructor sets `Repeat = 1; Style = EchoStyle.Plain`, so defaults are always sent.
 17. Write-only: requests serialize, but `applied[].step` comes back with all members `null`.
 18. `stats` is an empty class; entries are boxed `decimal`s in `AdditionalData`.
-19. 400/422 errors (`ForbiddenWord`, `ValidationError`, `TooManySteps`, `EmptyPattern`) have no type; fields only via body inspection. 404/413/415/429/5xx are typed.
+19. 400/422 errors (`ForbiddenWord`, `ValidationError`, `TooManySteps`, `EmptyPattern`) still have no type; fields only via body inspection. 404/413/415/429/5xx are typed. Declared headers are not modeled.
 20. Unknown enum values become `null` and the raw string is lost (offline, Smithy repo).
-21. `RetryHandler` retries 429/503/504 by status (~21 s), then throws `AggregateException` of untyped `ApiException`s; the typed `QuotaExceeded` is lost unless you configure `RetryHandlerOption`.
-22. Generic smithy-rs clients don't retry until `retry_config` is set; then 3 attempts with ~15–100 ms backoff. `retry_after_ms` is not read.
+21. `RetryHandler` retries 429/503/504 by status and now waits `Retry-After` (4 attempts 1 s apart, ~3–3.5 s; was ~21 s), then throws `AggregateException` of untyped `ApiException`s; the typed `QuotaExceeded` is lost unless you configure `RetryHandlerOption`.
+22. Generic smithy-rs clients don't retry until `retry_config` is set; then 3 attempts within ~50–140 ms. Neither `retry_after_ms` nor `Retry-After` is read (no header classifier for generic clients).
 23. Codegen runs in Gradle (JDK 17+). smithy-rs output isn't rustfmt/clippy-clean, and its default features pull in an unused legacy HTTP stack (the example turns them off).
 24. Unknown enum values pass through as plain strings but are typed as known ones (offline).
-25. `@retryable` honoured by default with 3 attempts (TS: 1.4–2.1 s total backoff; Python: ~50 ms jitter); neither reads `retry_after_ms`.
+25. `@retryable` honoured by default with 3 attempts; neither reads `retry_after_ms`. TS waits at least `Retry-After` (2.0–2.7 s total backoff, was 1.4–2.1 s). Python reads only `x-amz-retry-after`, so it ignores `Retry-After` and makes all 3 attempts within ~70–120 ms, well inside the 1 s asked for.
 26. `NodeHttpHandler` speaks HTTP/1.1 only (no ALPN offered); no connect timeout by default.
 27. Unknown union variants become `TransformUnionUnknown(tag='unknown')`, losing the wire key.
 28. smithy-python is unpublished: built from a pinned commit, needs exactly Java 17, and its output depends on the `ruff`/`pandoc` on `PATH`.
@@ -449,30 +464,35 @@ every OpenAPI example, `repeat: 0` in the tier-1 and Smithy ones. progenitor's `
 
 ## Known platform-side gaps that affect tier 2
 
-These are properties of what the platform serves, not of a generator. Each would need a change in
-the platform's OpenAPI or Smithy output.
+These are properties of what the platform serves, not of a generator. Platform commit `bcb9e21`
+addressed the first two (the body is unchanged); the third is open.
 
-**1. `x-amzn-errortype` is not declared as a response header in OpenAPI.** No error response has a
-`headers` entry, so no OpenAPI generator models it; all four OpenAPI examples read it from the raw
-response, where it always equals the body `code`.
-*If fixed:* generators that model response headers would expose it as a typed field. It would
-**not** change dispatch: none of the four OpenAPI generators picks an error type by header, so
-Kiota would still choose by status *(inference; not tested)*. Native Smithy clients already read it
-(restJson1 protocol), so they are unaffected.
+**1. Addressed: `x-amzn-errortype` is now declared in OpenAPI.** Every per-status error response
+declares it as a required header whose schema is an `enum` of the type names at that status
+(`4XX`/`5XX`: an optional plain string). What improved: openapi-typescript types it per status
+(`"ForbiddenWord" | "OutputTooLarge"` on `echo`'s 422). What didn't: openapi-fetch hands back a
+plain `Response`, so that type never reaches the caller; Kiota, openapi-python-client and
+progenitor don't generate response headers at all. As expected, dispatch didn't change: no
+OpenAPI generator picks an error type by header. Every OpenAPI example still reads it from the
+raw response. Native Smithy clients already read it; the Smithy → OpenAPI → Kiota path doesn't see
+it, because smithy-openapi converts the Smithy model, which intentionally doesn't model it.
 
-**2. The retry hint is only in the body (`retry_after_ms`); there is no `Retry-After` header.** No
-generator reads modeled body members for backoff. smithy-typescript and Kiota read `Retry-After`,
-smithy-python reads `x-amz-retry-after`; smithy-rs doesn't read the body field (whether it would
-honour a header wasn't tested, since none is sent). The OpenAPI `x-i6-error: {retryable}`
-extension is ignored by all four OpenAPI generators.
-*If fixed* (sending `Retry-After` with 429): smithy-typescript and Kiota would wait as long as the
-server asks instead of their own backoff (per the Smithy README, all native clients currently retry
-"well inside the 1000 ms it asks for"). It would not stop Kiota throwing `AggregateException` after
-its last retry, and it would not make the OpenAPI clients retry at all.
+**2. Addressed: `Retry-After` is now sent and declared.** Error types with a retry hint send
+`Retry-After: <seconds>` (`retry_after_ms` rounded up, at least 1; `QuotaExceeded`: `1`); the
+OpenAPI documents declare it as required on 429 and optional on 503. What improved: smithy-typescript
+waits at least the header (2.0–2.7 s total backoff instead of 1.4–2.1 s), and Kiota, on both
+routes, waits it instead of its own 3/6/12 s (4 attempts in ~3–3.5 s instead of ~21 s). What
+didn't: Kiota still throws `AggregateException` of untyped `ApiException`s after its last retry,
+so both .NET examples keep a per-request `RetryHandlerOption`; smithy-rs and smithy-python ignore
+the header (smithy-python parses only `x-amz-retry-after`) and still retry well inside the second
+asked for; the other three OpenAPI clients never retry, and openapi-typescript's typed header is
+again behind a plain `Response`. The `x-i6-error: {retryable}` extension is still ignored by every
+OpenAPI generator.
 
-**3. Several error shapes share a status (400 and 422).** On `echo`, `ValidationError`,
+**3. Open: several error shapes share a status (400 and 422).** On `echo`, `ValidationError`,
 `BadRequest` share 400 and `ForbiddenWord`, `OutputTooLarge` share 422; on `transform`,
-`TooManySteps` shares 400 and `EmptyPattern`, `ResultTooLarge` share 422. Effects today:
+`TooManySteps` shares 400 and `EmptyPattern`, `ResultTooLarge` share 422. Effects, unchanged
+in this round:
 
 - Kiota (OpenAPI) can't build an error type for a `oneOf` + discriminator status, so those fall back
   to `ApiError {Code, Message}`.
