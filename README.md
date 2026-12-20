@@ -23,6 +23,11 @@ Both show:
   `TooManySteps`, `EmptyPattern`, and the `Unknown` arm for error types newer
   than the SDK.
 
+[`COMPARISON.md`](COMPARISON.md) sets these programs side by side with clients
+generated from the platform's OpenAPI documents and Smithy model (Rust,
+TypeScript, Python, .NET): the same scenarios, a scorecard and a
+recommendation per language.
+
 ## Run
 
 Start the platform from a checkout of the platform repository (`i6-api`; its
