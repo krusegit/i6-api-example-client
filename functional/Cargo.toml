@@ -5,8 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-i6-api-sdk-client = { git = "https://github.com/krusegit/i6-api-sdk-client", rev = "9390826cdde2e4b5a06ad497631b7e97e846e9cc" }
+i6-api-sdk-client = { git = "https://github.com/krusegit/i6-api-sdk-client", rev = "f5b83809015f517c9bc0eae3a183c7c65abf995e" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints.rust]

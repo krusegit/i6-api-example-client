@@ -8,12 +8,18 @@ The same `echo-alpha` and `echo-beta` calls, made three ways:
 | 2 | OpenAPI typegen: progenitor (Rust), orval (Node), openapi-python-client (Python), Kiota (.NET) | [`i6-api-example-client-openapi`][oa] |
 | 2 | Smithy codegen: smithy-rs, smithy-typescript, smithy-python, Smithy → OpenAPI → Kiota (.NET) | [`i6-api-example-client-smithy`][sm] |
 
-Everything below comes from those repositories' example files and READMEs: OpenAPI repo at
-`3f64cf3`, Smithy repo at `f5cc4e1`, SDK at `9390826` (the revision this repository pins; the
-SDK's later `002c98f` only regenerates its spec snapshots). The tier-2 findings were measured
-against platform commit `348403c`, which enforces **one error type per (operation, status)**
-(see [Known platform-side gaps](#known-platform-side-gaps-that-affect-tier-2)), folds
-`BadRequest` into `ValidationError`, and renames the `4XX`/`5XX` fallback schema `ApiError` →
+`idiomatic/` and the one short main per language in the other two repositories make the same four
+calls: repeat a message, shout it, run a text through a list of steps, and handle the typed errors
+of a rejected call. The snippets come from those files.
+
+What the tier-2 examples don't show (`QuotaExceeded`, retries, response headers, undeclared errors,
+unknown values) is described in text: these are properties of the generator, not of the example.
+They come from the repositories' READMEs and, except for the generator settings changed since
+(orval `baseUrl`, `class_overrides`, progenitor builders), were measured before the examples were
+shortened (OpenAPI repo at `3f64cf3`, Smithy repo at `f5cc4e1`), against platform commit `348403c`.
+That commit enforces **one error type per (operation, status)**
+(see [Known platform-side gaps](#known-platform-side-gaps-that-affect-tier-2)),
+folds `BadRequest` into `ValidationError`, and renames the `4XX`/`5XX` fallback schema `ApiError` →
 `UnknownError`, now open (`additionalProperties: true`).
 "Live", "offline" and "code" in quoted findings mean what the source README says: observed against
 the platform, tested against a stub, or read from generated code. Statements marked
@@ -24,7 +30,7 @@ the platform, tested against a stub, or read from generated code. Statements mar
 | Language | Use | Why | Runner-up |
 |---|---|---|---|
 | Rust | **Tier 1 SDK** | One git dependency, no codegen on your side. Per-operation error enums chosen by `x-amzn-errortype`, `Unknown` fallbacks for new enum values, union variants and error types, `retry_after()` for the hint, rustls + ALPN h2 by default. | smithy-rs: equally typed and forward compatible, but needs a Gradle/JDK build, retries are off until you enable them and `Retry-After` is ignored. Avoid progenitor: it still can't generate from the documents as served (it handles one error type per *operation*). |
-| TypeScript / Node | **orval** (fetch client) | An npm dev dependency, no runtime package, output clean under full strict `tsc`. Each call returns a union with one member per declared status, so `status === 422` narrows `data` to `ForbiddenWord` with no cast or `in` check; undeclared errors arrive as the open `UnknownError`. The base URL needs a one-line `fetch` wrapper. | smithy-typescript: one exception class per error, `@retryable` retried by default and waiting at least `Retry-After`, unknown union variants kept as `$unknown`; but a Gradle/JDK build, and HTTP/1.1 only. |
+| TypeScript / Node | **orval** (fetch client) | An npm dev dependency, no runtime package, output clean under full strict `tsc`. Each call returns a union with one member per declared status, so `status === 422` narrows `data` to `ForbiddenWord` with no cast or `in` check; undeclared errors arrive as the open `UnknownError`. The base URL is a generator setting (`baseUrl`, here read from `I6_BASE_URL` at run time), not a per-client option. | smithy-typescript: one exception class per error, `@retryable` retried by default and waiting at least `Retry-After`, unknown union variants kept as `$unknown`; but a Gradle/JDK build, and HTTP/1.1 only. |
 | Python | **openapi-python-client** | Published, pinned and plain `pip`/`uv`; one typed class per error status, and the open `UnknownError` keeps the members it doesn't model. Caveat: unknown enum values and union variants raise *(code reading)*, so regenerate before the server adds them. | smithy-python has the nicer API (exceptions, retries, unknown-value handling), but it is unpublished, pre-release and needs exactly Java 17 to build. |
 | .NET | **Kiota from the OpenAPI documents** | One `dotnet tool`; one typed exception per error status (`ForbiddenWord.Word`, `ValidationError.Field`/`Reason`, …); undeclared errors arrive as `UnknownError`, the rest of the body in `AdditionalData`. Caveats: the `Transform` union is write-only, `stats` is untyped, and the default `RetryHandler` turns the 429 into an `AggregateException` unless you set a `RetryHandlerOption`. | Smithy → OpenAPI → Kiota if you need to read the union back (`unionStrategy: structure`): also one typed exception per error, but two generators with a Gradle/JDK step, and undeclared errors lose their body. |
 
@@ -36,74 +42,67 @@ before you pick.
 ## Scenario 1: union request (`echo-beta` `transform`)
 
 A `transform` request carries a list of union steps; each step is a JSON object with exactly one
-key (`{"case":{"style":"title"}}`). The repositories use slightly different inputs (tier 1:
-`"hello platform"`; OpenAPI: `"hello world"`; Smithy: `"Hello, i6 world"`).
+key (`{"case":{"style":"upper"}}`). All examples send the same text and steps.
 
-**Tier 1, idiomatic** ([`idiomatic/src/main.rs`][t1i]); [`functional/`][t1f] builds the same values with small constructor functions:
+**Tier 1** ([`idiomatic/src/main.rs`][t1i]): one constructor per variant; [`functional/`][t1f] uses the same ones.
 
 ```rust
-let request = echo_beta::TransformRequest {
-    text: "hello platform".to_string(),
-    steps: vec![
-        echo_beta::Transform::Replace(echo_beta::Replace {
-            from: "platform".to_string(),
-            to: "i6 world".to_string(),
-        }),
-        echo_beta::Transform::Case(echo_beta::Case {
-            style: echo_beta::CaseStyle::Upper,
-        }),
-        echo_beta::Transform::Reverse(echo_beta::Reverse {}),
-        echo_beta::Transform::Truncate(echo_beta::Truncate { max_chars: 5 }),
+let request = TransformRequest::new(
+    "hello platform",
+    [
+        Transform::replace("platform", "i6 world"),
+        Transform::case(CaseStyle::Upper),
+        Transform::reverse(),
+        Transform::truncate(5),
     ],
-};
+);
 let reply = client.echo_beta().transform(&request).await?;
 ```
 
-**OpenAPI, Rust (progenitor)** ([`rust/idiomatic/src/main.rs`][oa-rs]): strings are length-checked newtypes, hence `.parse()?`.
+**OpenAPI, Rust (progenitor)** ([`rust/src/main.rs`][oa-rs]): request builders convert their arguments; in the nested struct literals, strings are length-checked newtypes, hence `.parse()?`.
 
 ```rust
-let request = TransformRequest {
-    text: "hello world".parse()?,
-    steps: vec![
-        Transform::Case(Case {
-            style: CaseStyle::Title,
-        }),
-        Transform::Replace(Replace {
-            from: "World".parse()?,
-            to: "There".parse()?,
-        }),
-        Transform::Reverse(Reverse {}),
-        Transform::Truncate(Truncate { max_chars: 5 }),
-    ],
-};
-let transformed = beta.transform(&request).await?.into_inner();
+let request = TransformRequest::builder().text("hello platform").steps([
+    Transform::Replace(Replace {
+        from: "platform".parse()?,
+        to: "i6 world".parse()?,
+    }),
+    Transform::Case(Case {
+        style: CaseStyle::Upper,
+    }),
+    Transform::Reverse(Reverse {}),
+    Transform::Truncate(Truncate { max_chars: 5 }),
+]);
+let reply = beta.transform().body(request).send().await?;
 ```
 
-**OpenAPI, TypeScript (orval)** ([`node/main.ts`][oa-ts]): operations are methods named by `operationId`; the enum is an `as const` object.
+**OpenAPI, TypeScript (orval)** ([`node/main.ts`][oa-ts]): operations are plain functions named by `operationId`, with no client object; the enum is an `as const` object.
 
 ```ts
-const steps: echoBeta.Transform[] = [
-  { case: { style: echoBeta.CaseStyle.title } },
-  { replace: { from: "World", to: "There" } },
-  { reverse: {} },
-  { truncate: { max_chars: 5 } },
-];
-const transform = await beta.transform({ text: "hello world", steps });
+const transformed = await transform({
+  text: "hello platform",
+  steps: [
+    { replace: { from: "platform", to: "i6 world" } },
+    { case: { style: CaseStyle.upper } },
+    { reverse: {} },
+    { truncate: { max_chars: 5 } },
+  ],
+});
 ```
 
-**OpenAPI, Python (openapi-python-client)** ([`python/main.py`][oa-py]): union members are anonymous classes.
+**OpenAPI, Python (openapi-python-client)** ([`python/main.py`][oa-py]): one class per union member, named by `class_overrides` in the generator config.
 
 ```python
-Step = TransformType0 | TransformType1 | TransformType2 | TransformType3
-# …
-steps: list[Step] = [
-    TransformType1(case=Case(style=CaseStyle.TITLE)),
-    TransformType2(replace=Replace(from_="World", to="There")),
-    TransformType0(reverse=Reverse()),
-    TransformType3(truncate=Truncate(max_chars=5)),
-]
-body = TransformRequest(text="hello world", steps=steps)
-answer = transform.sync_detailed(client=beta, body=body)
+pipeline = TransformRequest(
+    text="hello platform",
+    steps=[
+        ReplaceStep(replace=Replace(from_="platform", to="i6 world")),
+        CaseStep(case=Case(style=CaseStyle.UPPER)),
+        ReverseStep(reverse=Reverse()),
+        TruncateStep(truncate=Truncate(max_chars=5)),
+    ],
+)
+transformed = transform.sync(client=beta, body=pipeline)
 ```
 
 **OpenAPI, .NET (Kiota)** ([`dotnet/example/Program.cs`][oa-cs]): a composed wrapper with one property per member; set exactly one.
@@ -111,64 +110,67 @@ answer = transform.sync_detailed(client=beta, body=body)
 ```csharp
 var transformed = await beta.Transform.PostAsync(new TransformRequest
 {
-    Text = "hello world",
+    Text = "hello platform",
     Steps =
     [
-        new() { TransformMember2 = new() { Case = new() { Style = CaseStyle.Title } } },
-        new() { TransformMember3 = new() { Replace = new() { From = "World", To = "There" } } },
+        new() { TransformMember3 = new() { Replace = new() { From = "platform", To = "i6 world" } } },
+        new() { TransformMember2 = new() { Case = new() { Style = CaseStyle.Upper } } },
         new() { TransformMember1 = new() { Reverse = new() } },
         new() { TransformMember4 = new() { Truncate = new() { MaxChars = 5 } } },
     ],
 });
 ```
 
-**Smithy, Rust (smithy-rs)** ([`rust/idiomatic/src/main.rs`][sm-rs]): fluent builders; struct builders with required members return `Result`.
+**Smithy, Rust (smithy-rs)** ([`rust/src/main.rs`][sm-rs]): fluent builders; struct builders with required members return `Result`.
 
 ```rust
+let replace = Replace::builder().from("platform").to("i6 world").build()?;
+let case = Case::builder().style(CaseStyle::Upper).build()?;
+let reverse = ReverseStruct::builder().build();
+let truncate = Truncate::builder().max_chars(5).build()?;
 let reply = beta
     .transform()
-    .text("Hello, i6 world")
-    .steps(TransformUnion::Reverse(ReverseStruct::builder().build()))
-    .steps(TransformUnion::Case(
-        Case::builder().style(CaseStyle::Upper).build()?,
-    ))
-    .steps(TransformUnion::Replace(
-        Replace::builder().from("O").to("0").build()?,
-    ))
-    .steps(TransformUnion::Truncate(
-        Truncate::builder().max_chars(8).build()?,
-    ))
+    .text("hello platform")
+    .steps(TransformUnion::Replace(replace))
+    .steps(TransformUnion::Case(case))
+    .steps(TransformUnion::Reverse(reverse))
+    .steps(TransformUnion::Truncate(truncate))
     .send()
     .await?;
 ```
 
-**Smithy, TypeScript (smithy-typescript)** ([`node/main.ts`][sm-ts]); smithy-python ([`python/main.py`][sm-py]) builds the same list from classes, `TransformUnionReverse(ReverseStruct())`, `TransformUnionCase(Case(style=CaseStyle.UPPER))`, …:
+**Smithy, TypeScript (smithy-typescript)** ([`node/main.ts`][sm-ts]):
 
 ```ts
-const steps: TransformUnion[] = [
-  { reverse: {} },
-  { case: { style: CaseStyle.UPPER } },
-  { replace: { from: "O", to: "0" } },
-  { truncate: { max_chars: 8 } },
-];
-const out = await beta.transform({ text: "Hello, i6 world", steps });
+const transformed = await beta.transform({
+  text: "hello platform",
+  steps: [
+    { replace: { from: "platform", to: "i6 world" } },
+    { case: { style: CaseStyle.UPPER } },
+    { reverse: {} },
+    { truncate: { max_chars: 5 } },
+  ],
+});
 ```
 
-(Smithy → OpenAPI → Kiota for .NET: like the OpenAPI .NET version, with named properties: `new() { Case = new() { Style = Beta.CaseStyle.Upper } }`.)
+smithy-python ([`python/main.py`][sm-py]) takes the same list as typed dicts,
+`{"replace": {"from_": "platform", "to": "i6 world"}}`, or as classes (`TransformUnionReplace`, …).
+Smithy → OpenAPI → Kiota ([`dotnet/example/Program.cs`][sm-cs]) is like the OpenAPI .NET version,
+but with named properties: `new() { Case = new() { Style = Beta.CaseStyle.Upper } }`.
 
 What differs, beyond syntax:
 
 - **Reading the union back.** Every response echoes each step in `applied[].step`. Tier 1,
-  progenitor, orval, openapi-python-client, smithy-typescript and smithy-python decode it (the
-  latter four check the round trip in the example). **OpenAPI → Kiota cannot**: `Transform` has
-  no discriminator, and every member comes back `null`; the example prints the `StepKind` enum
-  instead. Smithy → OpenAPI → Kiota decodes it only with `unionStrategy: "structure"`.
+  progenitor, orval, openapi-python-client and the native Smithy clients decode it. **OpenAPI →
+  Kiota cannot**: `Transform` has no discriminator, and every member comes back `null`; read the
+  `StepKind` enum in `applied[].kind` instead. Smithy → OpenAPI → Kiota decodes it only with
+  `unionStrategy: "structure"`.
 - **"Exactly one key" is enforced by types** in tier 1, progenitor, openapi-python-client,
   smithy-rs and smithy-python. orval accepts `{ reverse: {}, case: {…} }`; both Kiota routes let
   you set two properties.
-- **Names leak from the schema form**: `TransformType0..3` (openapi-python-client),
-  `TransformMember1..4` (Kiota), `TransformUnion`/`ReverseStruct` (Smithy). Tier 1, progenitor
-  and orval keep `Transform`/`Reverse`.
+- **Names leak from the schema form**: `TransformMember1..4` (Kiota), `TransformUnion`/`ReverseStruct`
+  (Smithy). openapi-python-client also numbers the members unless `class_overrides` names them, and
+  has no `Transform` alias. Tier 1, progenitor and orval keep `Transform`/`Reverse`.
 - **The `stats` map**: `BTreeMap<String, u64>` (tier 1), `HashMap<String, i64>` (progenitor,
   smithy-rs), `{[key: string]: number}` / `Record<string, number>` (TS, loses precision above
   2^53), `dict[str, int]` (both Python), an empty class with boxed `decimal`s in `AdditionalData`
@@ -176,7 +178,7 @@ What differs, beyond syntax:
 
 ## Scenario 2: typed errors (`echo-alpha` `echo`)
 
-`"top secret plan"` → 422 `ForbiddenWord {word}`; `"trigger:quota"` → 429 `QuotaExceeded
+`"top secret plans"` → 422 `ForbiddenWord {word}`; `"trigger:quota"` → 429 `QuotaExceeded
 {retry_after_ms}` (retryable); `repeat: 0`, or an output over 100 000 characters → 400
 `ValidationError {field: "repeat", reason}`. On `transform`, 17 steps and an empty `replace.from`
 are 400 `ValidationError`s too (`field` `steps`, `steps[i].replace.from`), and a result over
@@ -184,128 +186,148 @@ are 400 `ValidationError`s too (`field` `steps`, `steps[i].replace.from`), and a
 `{"code":"<Type>","message":…,<fields>}` with the header `x-amzn-errortype: <Type>`;
 `QuotaExceeded` also sends `Retry-After: 1` (seconds, `retry_after_ms` rounded up). Every error
 status of an operation has exactly one type, so the OpenAPI documents have one `$ref` per status
-and declare both headers. The tier-2 examples also call `info` through a path with an empty
-segment, a `400 ValidationError` that `info` doesn't declare ([Scenario 3](#scenario-3-forward-compatibility)).
+and declare both headers.
 
-**Tier 1, idiomatic** ([`idiomatic/src/main.rs`][t1i]): one `match` per call; [`functional/`][t1f] has the same arms, mapped to an `Outcome` value whose `Kind::ValidationError` carries the `field`.
+The examples send the forbidden word and handle `ForbiddenWord` and `ValidationError`.
+
+**Tier 1** ([`idiomatic/src/main.rs`][t1i]): one error enum per operation. `QuotaExceeded` also has a `RETRYABLE` constant and `retry_after()`.
 
 ```rust
 match client.echo_alpha().echo(&request).await {
-    Ok(reply) => println!("echo succeeded: {}", reply.message),
-    Err(Error::Operation(echo_alpha::EchoError::ForbiddenWord(e))) => {
-        println!("ForbiddenWord: the word {:?} is not allowed", e.word);
+    Ok(reply) => println!("{}", reply.message),
+    Err(Error::Operation(EchoError::ForbiddenWord(e))) => {
+        println!("{:?} is not allowed", e.word)
     }
-    Err(Error::Operation(echo_alpha::EchoError::QuotaExceeded(e))) => {
-        // … echo_alpha::QuotaExceeded::RETRYABLE, e.retry_after()
+    Err(Error::Operation(EchoError::ValidationError(e))) => {
+        println!("{}: {}", e.field, e.reason)
     }
-    Err(Error::Operation(echo_alpha::EchoError::ValidationError(e))) => {
-        println!("ValidationError: field {:?}: {}", e.field, e.reason);
-    }
-    Err(Error::Operation(echo_alpha::EchoError::Unknown(e))) => { /* … */ }
-    Err(Error::Operation(other)) => println!("other API error: {other}"),
     Err(other) => return Err(other.into()),
 }
 ```
 
-**OpenAPI, Rust (progenitor)** ([`rust/idiomatic/src/main.rs`][oa-rs]): works only after a document rewrite (below); `error_response` is a small helper that checks the status, and the declared headers are read by hand.
+**OpenAPI, Rust (progenitor)** ([`rust/src/main.rs`][oa-rs]): one merged enum per operation, only after a document rewrite (below). The declared headers have to be read by hand from the raw response.
 
 ```rust
-let response = error_response(alpha.echo(&request).await, 422);
-let errortype = errortype_header(&response);
-match response.into_inner() {
-    EchoError::ForbiddenWord(error) => {
-        println!("code: {}\nword: {}", error.code, error.word);
-        assert_eq!(errortype, error.code.to_string());
-        assert_eq!(error.word, "secret");
-    }
-    other => panic!("expected ForbiddenWord, got {other:?}"),
+match alpha.echo().body(request).send().await {
+    Ok(reply) => println!("{}", reply.message),
+    Err(Error::ErrorResponse(response)) => match response.into_inner() {
+        EchoError::ForbiddenWord(e) => println!("{:?} is not allowed", e.word),
+        EchoError::ValidationError(e) => println!("{}: {}", e.field, e.reason),
+        other => return Err(format!("{other:?}").into()),
+    },
+    Err(other) => return Err(other.into()),
 }
-// … the same shape for EchoError::QuotaExceeded(error) => error.retry_after_ms, plus:
-let retry_after = response.headers()["retry-after"].to_str()?.to_owned();
 ```
 
 **OpenAPI, TypeScript (orval)** ([`node/main.ts`][oa-ts]): errors are returned, not thrown; checking `status` narrows `data` to that status's schema. The headers are a plain `Headers` on every member.
 
 ```ts
-const forbidden = await alpha.echo({ message: "top secret plan" });
-if (forbidden.status !== 422) throw unexpected(forbidden, 422);
-console.log(`word: ${forbidden.data.word}`);
-// …
-const quota = await alpha.echo({ message: "trigger:quota" });
-if (quota.status !== 429) throw unexpected(quota, 429);
-const retryAfter = quota.headers.get("retry-after");
-// … and inside printError():
-const errorType = headers.get("x-amzn-errortype");
+const reply = await echo({ message: "top secret plans" });
+switch (reply.status) {
+  case 200:
+    console.log(reply.data.message);
+    break;
+  case 422:
+    console.log(`"${reply.data.word}" is not allowed`);
+    break;
+  case 400:
+    console.log(`${reply.data.field}: ${reply.data.reason}`);
+    break;
+  default:
+    throw new Error(reply.data.message);
+}
 ```
 
-**OpenAPI, Python** ([`python/main.py`][oa-py]): errors are returned, not raised; `parsed` is decoded to one class per status, but statically it is the union of all bodies, so a small helper narrows it with `isinstance`.
+**OpenAPI, Python** ([`python/main.py`][oa-py]): errors are returned, not raised; the reply is decoded to one class per status, but statically it is the union of all bodies, so `match` or `isinstance` narrows it. `sync` drops the status and headers; `sync_detailed` returns them too.
 
 ```python
-reply = echo.sync_detailed(client=alpha, body=request)
-forbidden = expect_error(reply, 422, ForbiddenWord)
-# …
-quota = expect_error(reply, 429, QuotaExceeded)
-# `retryable` and the declared `Retry-After` header are ignored: no retry.
-retry_after = reply.headers.get("retry-after")
-# …
-invalid = expect_error(reply, 400, ValidationError)
+match echo.sync(client=alpha, body=EchoRequest(message="top secret plans")):
+    case EchoResponse(message=message):
+        print(message)
+    case ForbiddenWord(word=word):
+        print(f'"{word}" is not allowed')
+    case ValidationError(field=field, reason=reason):
+        print(f"{field}: {reason}")
+    case other:
+        sys.exit(f"Unexpected reply: {other}")
 ```
 
-**OpenAPI, .NET (Kiota)** ([`dotnet/example/Program.cs`][oa-cs]): one generated exception class per status, with typed fields. The 429 call turns retries off: Kiota waits `Retry-After`, but after its last retry it throws `AggregateException`, not `QuotaExceeded`.
+**OpenAPI, .NET (Kiota)** ([`dotnet/example/Program.cs`][oa-cs]): one generated exception class per status, with typed fields. By default a 429 doesn't arrive as `QuotaExceeded`: Kiota waits `Retry-After` and retries, then throws `AggregateException`.
 
 ```csharp
-var forbidden = await Expect<ForbiddenWord>(() => alpha.Echo.PostAsync(new EchoRequest { Message = "top secret plan" }));
-Check(forbidden is { ResponseStatusCode: 422, Word: "secret" }, "expected 422 ForbiddenWord with word 'secret'");
-// …
-var quota = await Expect<QuotaExceeded>(() =>
-    alpha.Echo.PostAsync(new EchoRequest { Message = "trigger:quota" }, c => c.Options.Add(new RetryHandlerOption { MaxRetry = 0 })));
-var retryAfter = ResponseHeader(quota, "Retry-After");
+try
+{
+    var reply = await alpha.Echo.PostAsync(new EchoRequest { Message = "top secret plans" });
+    Console.WriteLine(reply?.Message);
+}
+catch (ForbiddenWord e)
+{
+    Console.WriteLine($"\"{e.Word}\" is not allowed");
+}
+catch (ValidationError e)
+{
+    Console.WriteLine($"{e.Field}: {e.Reason}");
+}
 ```
 
-**Smithy, Rust (smithy-rs)** ([`rust/idiomatic/src/main.rs`][sm-rs]):
+**Smithy, Rust (smithy-rs)** ([`rust/src/main.rs`][sm-rs]): one enum per operation, with accessor methods.
 
 ```rust
-match err.into_service_error() {
-    EchoError::ForbiddenWord(e) => {
-        println!("ForbiddenWord: word={:?} ({})", e.word(), e.message());
-        assert_eq!(e.word(), "secret");
-    }
-    other => panic!("expected ForbiddenWord, got {other:?}"),
+match alpha.echo().message("top secret plans").send().await {
+    Ok(reply) => println!("{}", reply.message()),
+    Err(err) => match err.into_service_error() {
+        EchoError::ForbiddenWord(e) => println!("{:?} is not allowed", e.word()),
+        EchoError::ValidationError(e) => println!("{}: {}", e.field(), e.reason()),
+        other => return Err(other.into()),
+    },
 }
-// … EchoError::QuotaExceeded(e) => e.retry_after_ms(), after 3 attempts
 ```
 
-**Smithy, TypeScript** ([`node/main.ts`][sm-ts]): `expectError` is a small `try`/`instanceof` helper; smithy-python's example has the same shape (`expect_error(ForbiddenWord, lambda: …)`).
+**Smithy, TypeScript** ([`node/main.ts`][sm-ts]): one exception class per error. `$metadata` on it has the number of attempts and the total retry delay.
 
 ```ts
-const forbidden = await expectError(ForbiddenWord, () => alpha.echo({ message: "top Secret plan" }));
-// …
-const quota = await expectError(QuotaExceeded, () => alpha.echo({ message: "trigger:quota" }));
-if (quota) {
-  const { attempts, totalRetryDelay } = quota.$metadata;
+try {
+  const reply = await alpha.echo({ message: "top secret plans" });
+  console.log(reply.message);
+} catch (err) {
+  if (err instanceof ForbiddenWord) {
+    console.log(`"${err.word}" is not allowed`);
+  } else if (err instanceof ValidationError) {
+    console.log(`${err.field}: ${err.reason}`);
+  } else {
+    throw err;
+  }
+}
 ```
+
+smithy-python ([`python/main.py`][sm-py]) has the same shape: `except ForbiddenWord as err:`, then `err.word`.
 
 **Smithy → OpenAPI → Kiota, .NET** ([`dotnet/example/Program.cs`][sm-cs]): the class is still chosen by status, which is now unambiguous; one `…ResponseContent` per error shape.
 
 ```csharp
-await Expect<Alpha.ForbiddenWordResponseContent>("forbidden word",
-    () => alpha.Echo.PostAsync(new() { Message = "top Secret plan" }),
-    e => (e is { Code: "ForbiddenWord", Word: "secret" }, $"word={e.Word}, {e.MessageEscaped}"));
+catch (Alpha.ForbiddenWordResponseContent e)
+{
+    Console.WriteLine($"\"{e.Word}\" is not allowed");
+}
+catch (Alpha.ValidationErrorResponseContent e)
+{
+    Console.WriteLine($"{e.Field}: {e.Reason}");
+}
 ```
 
 ### What each approach needs to get there
 
-| Approach | Error type chosen by | Error the operation doesn't declare | Workarounds in the example |
+| Approach | Error type chosen by | Error the operation doesn't declare | Settings and workarounds |
 |---|---|---|---|
 | Tier 1 SDK | `x-amzn-errortype`, else body `code` | `Unknown(ApiError { status, code, message })`; enums are `#[non_exhaustive]` | none |
-| progenitor | status → one merged untagged enum per operation; serde picks the variant whose one-value `code` enum matches | the open `UnknownError`, last variant: `code` and `message`, other members dropped (live) | `merge_errors` step on the document before generating (progenitor panics otherwise); headers read by hand |
-| orval | status: one union member per declared status | `UnknownError` member, other members as `[key: string]: unknown` (live) | one-line `fetch` wrapper for the base URL; headers from a plain `Headers` |
-| openapi-python-client | status, exactly one class each (no trial decoding) | `UnknownError`, other members in `additional_properties` (live) | `isinstance` narrowing via a structural `Protocol` (each package has its own `Response`) |
-| Kiota (OpenAPI) | status, one class each | `UnknownError`, other members in `AdditionalData` (live) | `RetryHandlerOption { MaxRetry = 0 }` on the 429 |
-| smithy-rs | `x-amzn-errortype`, else `code` | deprecated `Unhandled`: code and message in its metadata, `source()` the decoded shape if the service models it (live) | `RetryConfig::standard()` to get retries at all |
+| progenitor | status → one merged untagged enum per operation; serde picks the variant whose one-value `code` enum matches | the open `UnknownError`, last variant: `code` and `message`, other members dropped (live) | `merge_errors` step on the document before generating (progenitor panics otherwise); builder interface; headers read by hand |
+| orval | status: one union member per declared status | `UnknownError` member, other members as `[key: string]: unknown` (live) | runtime `baseUrl` setting (the default URLs are bare paths, which Node's `fetch` rejects); headers from a plain `Headers` |
+| openapi-python-client | status, exactly one class each (no trial decoding) | `UnknownError`, other members in `additional_properties` (live) | `class_overrides` to name the union members; `match` or `isinstance` to narrow |
+| Kiota (OpenAPI) | status, one class each | `UnknownError`, other members in `AdditionalData` (live) | `RetryHandlerOption { MaxRetry = 0 }` to get the typed 429 (not in the example) |
+| smithy-rs | `x-amzn-errortype`, else `code` | deprecated `Unhandled`: code and message in its metadata, `source()` the decoded shape if the service models it (live) | `RetryConfig::standard()` to get retries at all (not in the example) |
 | smithy-typescript | header, else `code`, looked up among all of the service's errors | the typed class if the service models the name (live); else the base `EchoAlphaServiceException` with `name` = the code (offline) | none |
 | smithy-python | header | plain `CallError` with `error_code` and status; members not parsed (live) | none |
-| Kiota (Smithy) | status, one shape each | plain `ApiException` with status and headers; body dropped (live) | `unionStrategy: "structure"`; `ShouldRetry` delegate to bound retries |
+| Kiota (Smithy) | status, one shape each | plain `ApiException` with status and headers; body dropped (live) | `unionStrategy: "structure"`; `RetryHandlerOption` to get the typed 429 (not in the example) |
 
 ## Scenario 3: forward compatibility
 
@@ -313,8 +335,8 @@ The platform treats adding enum values, union variants and error types as non-br
 deployed clients, and its own docs warn that "strict second-tier generators (closed enums without
 a fallback) may reject" new response values, so tier-2 clients should be regenerated first.
 Because an operation may not have two error types at one status, an error type added later
-reaches an older client at a status it doesn't declare, which is what the tier-2 examples' `info`
-scenario exercises (a `400 ValidationError` on an operation that declares no 400).
+reaches an older client at a status it doesn't declare. The last column was measured that way: `info`
+called through a path with an empty segment answers `400 ValidationError`, and `info` declares no 400.
 
 | Approach | New enum value in a response | New union variant in a response | New error type (undeclared status) |
 |---|---|---|---|
@@ -333,46 +355,35 @@ that newer servers can add fields"). The tier-2 READMEs don't test new fields on
 
 ## Idiomatic vs functional Rust (tier 1)
 
-Both crates make the same calls through the same SDK; they differ in structure, not in what the SDK
-requires.
+Both crates make the same four calls and print the same lines. `idiomatic/` is the one to start from.
 
 | | [`idiomatic/`][t1i] | [`functional/`][t1f] |
 |---|---|---|
-| Lines | 165 | 293 |
-| Shape | straight-line `main`, one `match` per call | `Scenario` table (name, call, expected `Kind`) → pure `echo_outcome`/`transform_outcome`/`report` → `main` prints |
-| Calls | sequential | all twelve scenarios concurrently (`join_all`) |
-| Errors | `?` with `Box<dyn Error>`; a transport error ends the run | every result becomes an `Outcome`; `NoAnswer` carries the innermost cause |
-| Checks | prints only | compares each outcome with the expected `Kind` (for a `ValidationError`, including its `field`), exits `1` on any mismatch |
+| Lines | 48 | 56 |
+| Shape | straight-line `main` | small functions from request to text, combined in `main` |
+| Calls | sequential | concurrent (`tokio::try_join!`) |
 | Lints | defaults | `warnings` denied, clippy `pedantic` + `nursery`, `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` denied |
-| Extra deps | `tokio` | `tokio`, `futures-util` |
-
-The error-handling core is identical: the same `Error::Operation(EchoError::…)` arms, including
-`Unknown` and the catch-all that `#[non_exhaustive]` requires. Pick **idiomatic** to learn the API
-or for a script; pick **functional** as a smoke test or CI probe, where you want every outcome
-checked and a non-zero exit. The OpenAPI (282 vs 294 lines) and Smithy (298 vs 299) repositories
-make the same split with their own Rust clients.
 
 ## Scorecard
 
-✅ works as you'd expect · ⚠️ works with a caveat or workaround · ❌ missing or broken. Lines are the
-example files, which are not equal in scope: the tier-1 programs don't parse `--help`, assert on
-success values or try an undeclared error, and the OpenAPI ones also check `x-amzn-errortype`
-against `code` and the 429's `Retry-After`. Two counts: idiomatic / functional.
+✅ works as you'd expect · ⚠️ works with a caveat or workaround · ❌ missing or broken. The scores rate
+the generated client, not the example. Lines are the example mains, which all make the same four
+calls.
 
 | Approach | Requests | Unions | Enums | Maps | Typed errors | Fwd compat | Retry | Transport | Setup | Lines |
 |---|---|---|---|---|---|---|---|---|---|---|
-| Tier 1 Rust SDK | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️¹ | ✅ | ✅ | 165 / 293 |
-| OpenAPI · progenitor | ⚠️² | ✅ | ✅ | ✅ | ⚠️³ | ❌⁴ | ❌⁵ | ⚠️⁶ | ❌⁷ | 282 / 294 |
-| OpenAPI · orval | ✅ | ⚠️⁸ | ✅ | ✅ | ✅⁹ | ⚠️¹⁰ | ❌⁵ | ⚠️¹¹ | ✅ | 198 |
-| OpenAPI · Python | ⚠️¹² | ⚠️¹³ | ✅ | ✅ | ✅ | ❌¹⁴ | ❌⁵ | ⚠️¹⁵ | ✅ | 248 |
-| OpenAPI · .NET Kiota | ⚠️¹⁶ | ❌¹⁷ | ✅ | ⚠️¹⁸ | ✅¹⁹ | ⚠️²⁰ | ⚠️²¹ | ✅ | ✅ | 240 |
-| Smithy · smithy-rs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²² | ✅ | ⚠️²³ | 298 / 299 |
-| Smithy · TypeScript | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²⁴ | ✅²⁵ | ⚠️²⁶ | ⚠️²³ | 205 |
-| Smithy · Python | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²⁷ | ⚠️²⁵ | ⚠️¹⁵ | ❌²⁸ | 231 |
-| Smithy · .NET Kiota | ⚠️²⁹ | ⚠️³⁰ | ✅ | ⚠️¹⁸ | ✅³¹ | ⚠️²⁰ | ⚠️²¹ | ✅ | ❌³² | 206 |
+| Tier 1 Rust SDK | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️¹ | ✅ | ✅ | 48 |
+| OpenAPI · progenitor | ⚠️² | ✅ | ✅ | ✅ | ⚠️³ | ❌⁴ | ❌⁵ | ⚠️⁶ | ❌⁷ | 53 |
+| OpenAPI · orval | ✅ | ⚠️⁸ | ✅ | ✅ | ✅⁹ | ⚠️¹⁰ | ❌⁵ | ⚠️¹¹ | ✅ | 43 |
+| OpenAPI · Python | ⚠️¹² | ⚠️¹³ | ✅ | ✅ | ✅ | ❌¹⁴ | ❌⁵ | ⚠️¹⁵ | ✅ | 72 |
+| OpenAPI · .NET Kiota | ⚠️¹⁶ | ❌¹⁷ | ✅ | ⚠️¹⁸ | ✅¹⁹ | ⚠️²⁰ | ⚠️²¹ | ✅ | ✅ | 50 |
+| Smithy · smithy-rs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²² | ✅ | ⚠️²³ | 51 |
+| Smithy · TypeScript | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²⁴ | ✅²⁵ | ⚠️²⁶ | ⚠️²³ | 42 |
+| Smithy · Python | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️²⁷ | ⚠️²⁵ | ⚠️¹⁵ | ❌²⁸ | 40 |
+| Smithy · .NET Kiota | ⚠️²⁹ | ⚠️³⁰ | ✅ | ⚠️¹⁸ | ✅³¹ | ⚠️²⁰ | ⚠️²¹ | ✅ | ❌³² | 50 |
 
 1. Each error type has a `RETRYABLE` constant, and `Error::retry_after()` / `QuotaExceeded::retry_after()` return the hint as a `Duration` (from the body's `retry_after_ms`), but the SDK has no retry loop of its own; you write it.
-2. Fields with defaults are not `Option`: `repeat: NonZeroU32`, `style: EchoStyle` must be written out (`NonZeroU32::new(3).unwrap()`); no builder.
+2. Builders (a non-default setting) fill in the defaults, which are then always sent. A value that doesn't convert, such as `repeat(0)`, is reported only by `send()` (`Error::InvalidRequest`).
 3. Only after the `merge_errors` document rewrite: one enum per operation that doesn't say which status carries which error, with the open `UnknownError` ordered last because it matches any error body. The declared headers are not generated.
 4. Unknown enum values and union variants fail the whole call (`InvalidResponsePayload`) *(code reading)*.
 5. `retryable` (`x-i6-error`) is ignored; it survives only as description text. No built-in retry for 429, and the declared `Retry-After` is read only by hand: no OpenAPI generator here models response headers.
@@ -383,7 +394,7 @@ against `code` and the 429's `Retry-After`. Two counts: idiomatic / functional.
 10. No runtime decoding: unknown values pass through but are typed as known ones *(not tested)*; unknown errors arrive as the open `UnknownError` (live).
 11. TLS via Node's global `fetch`; the README doesn't state whether HTTP/2 is negotiated.
 12. Defaults are always sent (`{'message': 'x', 'repeat': 1, 'style': 'plain'}`); renamed field `from_`.
-13. Members are anonymous `TransformType0..3`, with no `Transform` alias.
+13. The members are numbered classes unless `class_overrides` names them (`ReplaceStep`, …), one entry per member; there is no `Transform` alias.
 14. Unknown enum values and union variants raise (`ValueError`, `KeyError`) *(code reading)*; unknown errors are fine (`UnknownError`, live).
 15. HTTP/1.1 only over TLS (`httpx2` without `h2`; smithy-python uses urllib3).
 16. Every property nullable; the constructor sets `Repeat = 1; Style = EchoStyle.Plain`, so defaults are always sent.
@@ -416,7 +427,7 @@ addressed the first two; `348403c` resolved the third.
 
 **1. Addressed: `x-amzn-errortype` is declared in OpenAPI** on every per-status error response
 (required, a one-value `enum`; `4XX`/`5XX`: optional string). No OpenAPI generator here models
-response headers or dispatches on them, so every OpenAPI example reads it from the raw response.
+response headers or dispatches on them, so it is only in the raw response headers.
 Native Smithy clients read it; smithy-openapi converts the Smithy model, which intentionally
 doesn't model it, so the Smithy → OpenAPI → Kiota path never sees it.
 
@@ -474,7 +485,7 @@ repositories are. Selection rule: **established, stable tooling only**.
 | `dotnet openapi add` | — | NSwag 13 underneath; couldn't parse the documents. |
 
 Kiota is the only generator that works on the documents unmodified and degrades gracefully on
-unknown values; its gaps (union, map, retry) have workarounds in the example. OpenAPI Generator
+unknown values; its gaps (union, map, retry) can be worked around. OpenAPI Generator
 models the data best, but its error handling is buggy and its output heavy; NSwag needs the
 documents rewritten.
 
@@ -482,7 +493,7 @@ documents rewritten.
 
 | Generator | Version | Result |
 |---|---|---|
-| **orval** (chosen) | 8.54.0 | Errors typed per status, narrowing with no casts, full strict `tsc`, zero runtime dependencies; the base URL needs a small `fetch` wrapper. |
+| **orval** (chosen) | 8.54.0 | Errors typed per status, narrowing with no casts, full strict `tsc`, zero runtime dependencies; the base URL is set in the generator config. |
 | openapi-typescript + openapi-fetch (previous choice) | 7.13 / 0.17 | One union of all error bodies; needs `in` checks. |
 | @hey-api/openapi-ts | 0.99.0 | Like openapi-typescript; errors under strict flags (`exactOptionalPropertyTypes`). |
 | OpenAPI Generator `typescript-fetch` | 7.28.0 | Throws `ResponseError`, error body decoded by hand; the `case` key is renamed. |
@@ -541,12 +552,12 @@ per operation in every case, hence the merge step. The platform adopted one type
 [t1f]: functional/src/main.rs
 [sdk]: https://github.com/krusegit/i6-api-sdk-client
 [oa]: https://github.com/krusegit/i6-api-example-client-openapi
-[oa-rs]: https://github.com/krusegit/i6-api-example-client-openapi/blob/dev/rust/idiomatic/src/main.rs
+[oa-rs]: https://github.com/krusegit/i6-api-example-client-openapi/blob/dev/rust/src/main.rs
 [oa-ts]: https://github.com/krusegit/i6-api-example-client-openapi/blob/dev/node/main.ts
 [oa-py]: https://github.com/krusegit/i6-api-example-client-openapi/blob/dev/python/main.py
 [oa-cs]: https://github.com/krusegit/i6-api-example-client-openapi/blob/dev/dotnet/example/Program.cs
 [sm]: https://github.com/krusegit/i6-api-example-client-smithy
-[sm-rs]: https://github.com/krusegit/i6-api-example-client-smithy/blob/dev/rust/idiomatic/src/main.rs
+[sm-rs]: https://github.com/krusegit/i6-api-example-client-smithy/blob/dev/rust/src/main.rs
 [sm-ts]: https://github.com/krusegit/i6-api-example-client-smithy/blob/dev/node/main.ts
 [sm-py]: https://github.com/krusegit/i6-api-example-client-smithy/blob/dev/python/main.py
 [sm-cs]: https://github.com/krusegit/i6-api-example-client-smithy/blob/dev/dotnet/example/Program.cs
